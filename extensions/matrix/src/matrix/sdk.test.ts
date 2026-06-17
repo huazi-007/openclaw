@@ -1111,6 +1111,124 @@ describe("MatrixClient event bridge", () => {
     expect(failed).toEqual(["missing room key"]);
   });
 
+  it("triggers room key backup restore after decryption retry exhaustion", async () => {
+    vi.useFakeTimers();
+    const client = new MatrixClient("https://matrix.example.org", "token", {
+      encryption: true,
+      cryptoDatabasePrefix: "trigger-test",
+      idbSnapshotPath: path.join(
+        os.tmpdir(),
+        `matrix-trigger-${Math.random().toString(36).slice(2)}.json`,
+      ),
+    });
+    const delivered: string[] = [];
+    client.on("room.message", (_roomId, event) => {
+      delivered.push(event.type);
+    });
+
+    const encrypted = new FakeMatrixEvent({
+      roomId: "!room:example.org",
+      eventId: "$event",
+      sender: "@alice:example.org",
+      type: "m.room.encrypted",
+      ts: Date.now(),
+      content: {},
+      decryptionFailure: true,
+      decryptionFailureReason: DecryptionFailureCode.MEGOLM_UNKNOWN_INBOUND_SESSION_ID,
+    });
+
+    let restoreMadeKeyAvailable = false;
+    matrixJsClient.decryptEventIfNeeded = vi.fn(async () => {
+      if (restoreMadeKeyAvailable) {
+        encrypted.markDecrypted({
+          type: "m.room.message",
+          content: { msgtype: "m.text", body: "hello" },
+        });
+      }
+    });
+
+    const restoreSpy = vi.spyOn(client, "restoreRoomKeyBackup").mockImplementation(async () => {
+      restoreMadeKeyAvailable = true;
+      return {
+        success: true,
+        imported: 1,
+        total: 1,
+        backupVersion: "8",
+        loadedFromSecretStorage: true,
+        backup: {
+          serverVersion: "8",
+          activeVersion: "8",
+          trusted: true,
+          matchesDecryptionKey: true,
+          decryptionKeyCached: true,
+          keyLoadAttempted: true,
+          keyLoadError: null,
+        },
+      };
+    });
+
+    await client.start();
+    matrixJsClient.emit("event", encrypted);
+    encrypted.emit("decrypted", encrypted, new Error("missing room key"));
+
+    await vi.advanceTimersByTimeAsync(300_000);
+    expect(matrixJsClient.decryptEventIfNeeded).toHaveBeenCalledTimes(9);
+    expect(restoreSpy).toHaveBeenCalledTimes(1);
+    expect(delivered).toEqual(["m.room.message"]);
+  });
+
+  it("throttles room key backup restore after decryption retry exhaustion", async () => {
+    vi.useFakeTimers();
+    const client = new MatrixClient("https://matrix.example.org", "token", {
+      encryption: true,
+      cryptoDatabasePrefix: "throttle-test",
+      idbSnapshotPath: path.join(
+        os.tmpdir(),
+        `matrix-throttle-${Math.random().toString(36).slice(2)}.json`,
+      ),
+    });
+    const restoreSpy = vi.spyOn(client, "restoreRoomKeyBackup").mockResolvedValue({
+      success: true,
+      imported: 0,
+      total: 0,
+      backupVersion: "8",
+      loadedFromSecretStorage: true,
+      backup: {
+        serverVersion: "8",
+        activeVersion: "8",
+        trusted: true,
+        matchesDecryptionKey: true,
+        decryptionKeyCached: true,
+        keyLoadAttempted: true,
+        keyLoadError: null,
+      },
+    });
+
+    matrixJsClient.decryptEventIfNeeded = vi.fn(async () => {});
+
+    await client.start();
+
+    for (let i = 0; i < 3; i += 1) {
+      const encrypted = new FakeMatrixEvent({
+        roomId: "!room:example.org",
+        eventId: `$event-${i}`,
+        sender: "@alice:example.org",
+        type: "m.room.encrypted",
+        ts: Date.now(),
+        content: {},
+        decryptionFailure: true,
+        decryptionFailureReason: DecryptionFailureCode.MEGOLM_UNKNOWN_INBOUND_SESSION_ID,
+      });
+      matrixJsClient.emit("event", encrypted);
+      encrypted.emit("decrypted", encrypted, new Error("missing room key"));
+    }
+
+    await vi.advanceTimersByTimeAsync(300_000);
+
+    expect(restoreSpy).toHaveBeenCalledTimes(1);
+    expect(matrixJsClient.decryptEventIfNeeded).toHaveBeenCalledTimes(24);
+  });
+
   it("does not start duplicate retries when crypto signals fire while retry is in-flight", async () => {
     vi.useFakeTimers();
     const client = new MatrixClient("https://matrix.example.org", "token", {

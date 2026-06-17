@@ -349,6 +349,9 @@ export class MatrixClient {
   private stopPersistPromise: Promise<void> | null = null;
   private verificationSummaryListenerBound = false;
   private currentSyncState: MatrixSyncState | null = null;
+  private decryptBackupRestorePromise: Promise<void> | null = null;
+  private lastDecryptBackupRestoreAttemptMs = 0;
+  private readonly decryptBackupRestoreMinIntervalMs = 60_000;
 
   readonly dms = {
     update: async (): Promise<boolean> => {
@@ -466,6 +469,12 @@ export class MatrixClient {
       },
       emitFailedDecryption: (roomId, event, error) => {
         this.emitter.emit("room.failed_decryption", roomId, event, error);
+      },
+      onExhaustedDecryptRetries: async ({ roomId, eventId }) => {
+        if (!this.encryptionEnabled || !this.started) {
+          return false;
+        }
+        return await this.maybeRestoreRoomKeyBackupForDecryptionFailure({ roomId, eventId });
       },
     });
     if (!this.encryptionEnabled) {
@@ -1529,6 +1538,59 @@ export class MatrixClient {
       this.recoveryKeyStore.discardStagedRecoveryKey();
       return await fail(formatMatrixErrorMessage(err));
     }
+  }
+
+  private async maybeRestoreRoomKeyBackupForDecryptionFailure(params: {
+    roomId: string;
+    eventId: string;
+  }): Promise<boolean> {
+    if (!this.encryptionEnabled || !this.started) {
+      return false;
+    }
+    if (this.decryptBackupRestorePromise) {
+      return false;
+    }
+    const now = Date.now();
+    if (now - this.lastDecryptBackupRestoreAttemptMs < this.decryptBackupRestoreMinIntervalMs) {
+      return false;
+    }
+    this.lastDecryptBackupRestoreAttemptMs = now;
+    this.decryptBackupRestorePromise = (async () => {
+      try {
+        const result = await this.restoreRoomKeyBackup();
+        if (result.success && result.imported > 0) {
+          LogService.info(
+            "MatrixClientLite",
+            `Restored ${result.imported}/${result.total} room key(s) from backup after decryption failure for ${params.eventId} in ${params.roomId}`,
+          );
+          this.decryptBridge?.retryPendingNow("roomKeyBackupRestored");
+          return true;
+        }
+        if (result.success) {
+          LogService.debug(
+            "MatrixClientLite",
+            "Key backup restore completed after decryption failure but no new keys were imported",
+          );
+        } else {
+          LogService.debug(
+            "MatrixClientLite",
+            "Key backup restore after decryption failure did not succeed:",
+            result.error,
+          );
+        }
+        return false;
+      } catch (err) {
+        LogService.warn(
+          "MatrixClientLite",
+          "Failed to restore room key backup after decryption failure:",
+          err,
+        );
+        return false;
+      } finally {
+        this.decryptBackupRestorePromise = null;
+      }
+    })();
+    return await this.decryptBackupRestorePromise;
   }
 
   async restoreRoomKeyBackup(

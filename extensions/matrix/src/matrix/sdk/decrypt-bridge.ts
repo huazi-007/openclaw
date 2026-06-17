@@ -87,6 +87,10 @@ export class MatrixDecryptBridge<TRawEvent extends DecryptBridgeRawEvent> {
       emitDecryptedEvent: (roomId: string, event: TRawEvent) => void;
       emitMessage: (roomId: string, event: TRawEvent) => void;
       emitFailedDecryption: (roomId: string, event: TRawEvent, error: Error) => void;
+      onExhaustedDecryptRetries?: (params: {
+        roomId: string;
+        eventId: string;
+      }) => boolean | Promise<boolean>;
     },
   ) {}
 
@@ -282,6 +286,17 @@ export class MatrixDecryptBridge<TRawEvent extends DecryptBridgeRawEvent> {
         "MatrixClientLite",
         `Giving up decryption retry for ${params.eventId} in ${params.roomId} after ${attempts - 1} attempts`,
       );
+      const onExhausted = this.deps.onExhaustedDecryptRetries;
+      if (onExhausted) {
+        Promise.resolve(onExhausted({ roomId: params.roomId, eventId: params.eventId }))
+          .then((shouldRetry) => {
+            if (shouldRetry) {
+              this.exhaustedDecryptRetries.delete(retryKey);
+              this.scheduleDecryptRetry(params);
+            }
+          })
+          .catch(noop);
+      }
       return;
     }
     const delayMs = Math.min(
